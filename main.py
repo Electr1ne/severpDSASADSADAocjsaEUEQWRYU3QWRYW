@@ -28,7 +28,6 @@ import wave
 from datetime import datetime, timezone
 
 import requests
-from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn
 from telegram import InlineKeyboardMarkup as Kb
 from telegram import LabeledPrice, Update
@@ -43,7 +42,6 @@ from telegram.ext import (
     filters,
 )
 
-load_dotenv()
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
