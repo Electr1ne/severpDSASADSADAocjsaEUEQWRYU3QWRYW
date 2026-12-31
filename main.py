@@ -1,3 +1,16 @@
+"""
+Бот Деда Мороза: голосовое новогоднее поздравление (с наступающим).
+Управление кнопками + ввод возраста числом + выбор пола + время суток + Telegram Stars + приоритет + бан + уведомления + админ-панель (SQLite).
+
+Запуск:
+    BOT_TOKEN=... SPEKO_API_KEY=... ADMIN_ID=123456789 python santa_sqlite.py
+    # если Telegram недоступен напрямую:
+    # TELEGRAM_PROXY=http://127.0.0.1:7890 python santa_sqlite.py
+
+Зависимости:
+    pip install python-telegram-bot==21.* requests python-dotenv
+"""
+
 import asyncio
 import base64
 import io
@@ -29,7 +42,6 @@ from telegram.ext import (
     filters,
 )
 
-
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -50,15 +62,15 @@ if not BOT_TOKEN or not SPEKO_API_KEY:
 
 ADMIN_ID: int | None = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
 DB_FILE = os.getenv("DB_FILE", "santa.db")
-STAR_PRICE = 5
-PRIORITY_PRICE = 7
+STAR_PRICE = 3
+PRIORITY_PRICE = 5
 
 PACK_PRICES = {
-    1: 5,
-    3: 12,
-    5: 19,
-    10: 35,
-    15: 48,
+    1: 3,
+    3: 7,
+    5: 11,
+    10: 20,
+    15: 30,
 }
 
 SPEKO_URL = "https://api.speko.dev/v1/synthesize"
@@ -67,6 +79,8 @@ MODEL = "google-tts:gemini-3.8-flash-lite-tts"
 
 DEFAULT_JOB_SECONDS = 8.0
 JOB_DURATIONS: list[float] = []
+
+SCHEMA_VERSION = 2
 
 WELCOME_TEXT = (
     "🎅 Здравствуй! Я Дед Мороз ❄️\n\n"
@@ -87,15 +101,22 @@ INFO_TEXT = (
 
 NAME_TEXT = "✍️ Как тебя зовут?\nНапиши имя сообщением (например: Миша, Анна или Сергей)"
 AGE_TEXT = "🎂 Сколько тебе лет?\nНапиши свой реальный возраст числом (например: 10, 16 или 32) 👇"
+GENDER_TEXT = "⚧️ Кто ты по полу?\nВыбери вариант кнопкой — это обязательно, чтобы поздравление звучало правильно 👇"
 TIMEOFDAY_TEXT = "🕰️ Какое сейчас время суток у тебя?\nВыбери вариант кнопкой 👇"
 BEHAVED_TEXT = "⭐ Ты вёл себя хорошо в этом году?\nВыбери вариант кнопкой 👇"
 HOBBY_TEXT = "🎈 Что ты любишь делать в свободное время?\nВыбери вариант под свой возраст или напиши свой ответ 👇"
 GIFT_TEXT = "🎁 Какой подарок ты хочешь получить?\nВыбери вариант кнопкой или напиши свой ответ 👇"
 
+GENDER_KB = Kb([
+    [Btn("👦 Мужской (парень / мужчина)", callback_data="gender:male")],
+    [Btn("👧 Женский (девушка / женщина)", callback_data="gender:female")],
+    [Btn("⬅️ Назад", callback_data="back:age")],
+])
+
 TIMEOFDAY_KB = Kb([
     [Btn("🌅 Утро", callback_data="tod:morning"), Btn("☀️ День", callback_data="tod:day")],
     [Btn("🌇 Вечер", callback_data="tod:evening"), Btn("🌙 Ночь", callback_data="tod:night")],
-    [Btn("⬅️ Назад", callback_data="back:age")],
+    [Btn("⬅️ Назад", callback_data="back:gender")],
 ])
 
 TIME_GREETINGS = {
@@ -242,54 +263,115 @@ def _connect_db() -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_tail: str) -> None:
+    cols = _table_columns(conn, table)
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_tail}")
+        log.info("Миграция БД: добавлена колонка %s.%s", table, column)
+
+
+def migrate_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL DEFAULT '',
+            full_name TEXT NOT NULL DEFAULT '',
+            credits INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 0,
+            free_claimed INTEGER NOT NULL DEFAULT 0,
+            greetings_count INTEGER NOT NULL DEFAULT 0,
+            stars_spent INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bans (
+            username TEXT PRIMARY KEY,
+            user_id INTEGER,
+            reason TEXT NOT NULL,
+            banned_by INTEGER,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            time TEXT NOT NULL,
+            type TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT NOT NULL DEFAULT '',
+            details TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+
+    _ensure_column(conn, "users", "username", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "users", "full_name", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "users", "credits", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(conn, "users", "priority", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "users", "free_claimed", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "users", "greetings_count", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "users", "stars_spent", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "users", "created_at", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "users", "gender", "TEXT NOT NULL DEFAULT ''")
+
+    _ensure_column(conn, "bans", "user_id", "INTEGER")
+    _ensure_column(conn, "bans", "reason", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "bans", "banned_by", "INTEGER")
+    _ensure_column(conn, "bans", "created_at", "TEXT NOT NULL DEFAULT ''")
+
+    _ensure_column(conn, "history", "time", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "history", "type", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "history", "user_id", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "history", "username", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "history", "details", "TEXT NOT NULL DEFAULT ''")
+
+    defaults = {
+        "stars_total": "0",
+        "greetings_total": "0",
+        "admin_test_stars": "0",
+        "admin_unlimited": "1",
+        "admin_priority": "1",
+    }
+    for k, v in defaults.items():
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (k, v))
+
+    cur_ver_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    try:
+        cur_ver = int(cur_ver_row["value"]) if cur_ver_row else 1
+    except ValueError:
+        cur_ver = 1
+
+    if cur_ver < 2:
+        conn.execute("UPDATE users SET gender = '' WHERE gender IS NULL")
+
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(SCHEMA_VERSION),),
+    )
+
+
 def init_db() -> None:
     with _connect_db() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT NOT NULL DEFAULT '',
-                full_name TEXT NOT NULL DEFAULT '',
-                credits INTEGER NOT NULL DEFAULT 1,
-                priority INTEGER NOT NULL DEFAULT 0,
-                free_claimed INTEGER NOT NULL DEFAULT 0,
-                greetings_count INTEGER NOT NULL DEFAULT 0,
-                stars_spent INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS bans (
-                username TEXT PRIMARY KEY,
-                user_id INTEGER,
-                reason TEXT NOT NULL,
-                banned_by INTEGER,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                time TEXT NOT NULL,
-                type TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
-                username TEXT NOT NULL DEFAULT '',
-                details TEXT NOT NULL DEFAULT ''
-            );
-            """
-        )
-        defaults = {
-            "stars_total": "0",
-            "greetings_total": "0",
-            "admin_test_stars": "0",
-            "admin_unlimited": "1",
-            "admin_priority": "1",
-        }
-        for k, v in defaults.items():
-            conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (k, v))
+        migrate_db(conn)
 
 
 init_db()
@@ -455,12 +537,13 @@ def ensure_user(user) -> dict:
     username = (user.username or "").lstrip("@").lower()
     full_name = user.full_name or ""
     with _connect_db() as conn:
+        migrate_db(conn)
         row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
         if not row:
             conn.execute(
                 """
-                INSERT INTO users (user_id, username, full_name, credits, priority, free_claimed, greetings_count, stars_spent, created_at)
-                VALUES (?, ?, ?, 1, 0, 0, 0, 0, ?)
+                INSERT INTO users (user_id, username, full_name, credits, priority, free_claimed, greetings_count, stars_spent, created_at, gender)
+                VALUES (?, ?, ?, 1, 0, 0, 0, 0, ?, '')
                 """,
                 (uid, username, full_name, now_str()),
             )
@@ -574,9 +657,22 @@ def years_word(age: int) -> str:
     return "лет"
 
 
-def vocative_name(name: str) -> str:
+def normalize_gender(gender: str | None) -> str:
+    return "female" if gender == "female" else "male"
+
+
+def vocative_name(name: str, gender: str = "male") -> str:
     clean = re.sub(r"[^А-Яа-яЁёA-Za-z\- ]", "", name).strip() or "друг"
     low = clean.lower()
+    g = normalize_gender(gender)
+    if g == "female":
+        if low.endswith("ия") and len(clean) > 3:
+            return clean[:-1] + "е"
+        if low.endswith("ья") and len(clean) > 3:
+            return clean[:-1] + "е"
+        if low.endswith(("а", "я")) and len(clean) > 2:
+            return clean
+        return clean
     if low.endswith(("а", "я")) and len(clean) > 2:
         return clean[:-1] + "е"
     return clean
@@ -859,9 +955,11 @@ def build_text(
     hobby: str,
     gift: str,
     wish: str,
+    gender: str = "male",
 ) -> str:
     group = age_group(age)
-    voc = vocative_name(name)
+    g = normalize_gender(gender)
+    voc = vocative_name(name, g)
     y_word = years_word(age)
     hobby_acc = hobby_accusative(hobby)
     hobby_time = hobby_activity_phrase(hobby)
@@ -874,50 +972,97 @@ def build_text(
     delight_word = "порадуют" if plural_gift else "порадует"
 
     if group == "child":
-        appeal = f"маленький друг {voc}"
-        praises = (
-            [
-                f"В твои {age} {y_word} ты старался быть молодцом, и я очень горжусь тобой!",
-                f"К твоим {age} {y_word} накопилось немало добрых дел — я всё заметил.",
-                f"В {age} {y_word} ты уже умеешь радовать близких — так держать!",
-            ]
-            if behaved
-            else [
-                f"В твои {age} {y_word} бывало всякое, но я точно знаю, что дальше ты будешь внимательнее!",
-                f"Небольшие шалости в {age} {y_word} — не беда, главное — помогать дома.",
-                f"Даже если в {age} {y_word} случались оплошности, я всё равно верю в тебя.",
-            ]
-        )
+        if g == "female":
+            appeal = f"маленькая подруга {voc}"
+            praises = (
+                [
+                    f"В твои {age} {y_word} ты старалась быть молодцом, и я очень горжусь тобой!",
+                    f"К твоим {age} {y_word} накопилось немало добрых дел — я всё заметил.",
+                    f"В {age} {y_word} ты уже умеешь радовать близких — так держать!",
+                ]
+                if behaved
+                else [
+                    f"В твои {age} {y_word} бывало всякое, но я точно знаю, что дальше ты будешь внимательнее!",
+                    f"Небольшие шалости в {age} {y_word} — не беда, главное — помогать дома.",
+                    f"Даже если в {age} {y_word} случались оплошности, я всё равно верю в тебя.",
+                ]
+            )
+        else:
+            appeal = f"маленький друг {voc}"
+            praises = (
+                [
+                    f"В твои {age} {y_word} ты старался быть молодцом, и я очень горжусь тобой!",
+                    f"К твоим {age} {y_word} накопилось немало добрых дел — я всё заметил.",
+                    f"В {age} {y_word} ты уже умеешь радовать близких — так держать!",
+                ]
+                if behaved
+                else [
+                    f"В твои {age} {y_word} бывало всякое, но я точно знаю, что дальше ты будешь внимательнее!",
+                    f"Небольшие шалости в {age} {y_word} — не беда, главное — помогать дома.",
+                    f"Даже если в {age} {y_word} случались оплошности, я всё равно верю в тебя.",
+                ]
+            )
     elif group == "teen":
         appeal = voc
-        praises = (
-            [
-                f"К твоим {age} {y_word} ты уже многого добился и не подводил близких!",
-                f"В {age} {y_word} твой характер заметен даже с Северного полюса.",
-                f"В {age} {y_word} у тебя уже есть стержень — это вызывает уважение.",
-            ]
-            if behaved
-            else [
-                f"В {age} {y_word} отрезок был непростым, но у тебя всё впереди — верю в тебя!",
-                f"Бывали промахи, зато к {age} {y_word} опыт уже есть. В 2027-м вытянешь.",
-                f"Пусть в {age} {y_word} не всё шло гладко, главный урок уже усвоен.",
-            ]
-        )
+        if g == "female":
+            praises = (
+                [
+                    f"К твоим {age} {y_word} ты уже многого добилась и не подводила близких!",
+                    f"В {age} {y_word} твой характер заметен даже с Северного полюса.",
+                    f"В {age} {y_word} у тебя уже есть стержень — это вызывает уважение.",
+                ]
+                if behaved
+                else [
+                    f"В {age} {y_word} отрезок был непростым, но у тебя всё впереди — верю в тебя!",
+                    f"Бывали промахи, зато к {age} {y_word} опыт уже есть. В 2027-м вытянешь.",
+                    f"Пусть в {age} {y_word} не всё шло гладко, главный урок уже усвоен.",
+                ]
+            )
+        else:
+            praises = (
+                [
+                    f"К твоим {age} {y_word} ты уже многого добился и не подводил близких!",
+                    f"В {age} {y_word} твой характер заметен даже с Северного полюса.",
+                    f"В {age} {y_word} у тебя уже есть стержень — это вызывает уважение.",
+                ]
+                if behaved
+                else [
+                    f"В {age} {y_word} отрезок был непростым, но у тебя всё впереди — верю в тебя!",
+                    f"Бывали промахи, зато к {age} {y_word} опыт уже есть. В 2027-м вытянешь.",
+                    f"Пусть в {age} {y_word} не всё шло гладко, главный урок уже усвоен.",
+                ]
+            )
     else:
-        appeal = f"дорогой {voc}"
-        praises = (
-            [
-                f"К твоим {age} {y_word} ты сохранил надёжность и тепло — это дорогого стоит.",
-                f"В {age} {y_word} ты умеешь держать слово и быть опорой для близких.",
-                f"В {age} {y_word} твоя выдержка и доброта делают мир лучше.",
-            ]
-            if behaved
-            else [
-                f"В {age} {y_word} пусть не всё шло по плану, дальше обязательно станет светлее.",
-                f"Иногда нужно выдохнуть — пусть грядущий этап даст тебе спокойную перезагрузку.",
-                f"Даже в сложные {age} {y_word} ты справился — это уже победа.",
-            ]
-        )
+        if g == "female":
+            appeal = f"дорогая {voc}"
+            praises = (
+                [
+                    f"К твоим {age} {y_word} ты сохранила надёжность и тепло — это дорогого стоит.",
+                    f"В {age} {y_word} ты умеешь держать слово и быть опорой для близких.",
+                    f"В {age} {y_word} твоя выдержка и доброта делают мир лучше.",
+                ]
+                if behaved
+                else [
+                    f"В {age} {y_word} пусть не всё шло по плану, дальше обязательно станет светлее.",
+                    f"Иногда нужно выдохнуть — пусть грядущий этап даст тебе спокойную перезагрузку.",
+                    f"Даже в сложные {age} {y_word} ты справилась — это уже победа.",
+                ]
+            )
+        else:
+            appeal = f"дорогой {voc}"
+            praises = (
+                [
+                    f"К твоим {age} {y_word} ты сохранил надёжность и тепло — это дорогого стоит.",
+                    f"В {age} {y_word} ты умеешь держать слово и быть опорой для близких.",
+                    f"В {age} {y_word} твоя выдержка и доброта делают мир лучше.",
+                ]
+                if behaved
+                else [
+                    f"В {age} {y_word} пусть не всё шло по плану, дальше обязательно станет светлее.",
+                    f"Иногда нужно выдохнуть — пусть грядущий этап даст тебе спокойную перезагрузку.",
+                    f"Даже в сложные {age} {y_word} ты справился — это уже победа.",
+                ]
+            )
 
     bridges = [
         f"Я знаю, что ты любишь {hobby_acc}, и от всего сердца желаю получить {gift_acc}.",
@@ -982,6 +1127,7 @@ async def process_job(app, job: dict):
     wish = random.choice(WISHES)
     hobby_text = resolve_hobby(job["hobby"], job.get("hobby_custom"))
     gift_text = resolve_gift(job["gift"], job.get("gift_custom"))
+    gender = normalize_gender(job.get("gender"))
     text = build_text(
         name=job["name"],
         age=job["age"],
@@ -990,6 +1136,7 @@ async def process_job(app, job: dict):
         hobby=hobby_text,
         gift=gift_text,
         wish=wish,
+        gender=gender,
     )
 
     eta_sec = estimate_wait_seconds(0, include_current=True)
@@ -1017,7 +1164,7 @@ async def process_job(app, job: dict):
                 update_user_fields(user_id, greetings_count=u.get("greetings_count", 0) + 1)
             tag = " [приоритет]" if job.get("priority") else ""
             tod = job.get("time_of_day", "day")
-            add_history("greeting", user_id, (u or {}).get("username", ""), f"имя={job['name']}, возраст={job['age']}, время={tod}{tag}")
+            add_history("greeting", user_id, (u or {}).get("username", ""), f"имя={job['name']}, возраст={job['age']}, пол={gender}, время={tod}{tag}")
 
         await bot.send_message(
             chat_id,
@@ -1101,10 +1248,13 @@ def profile_text(user_id: int) -> str:
     status = "♾️ Безлимит (админ)" if unlim else f"{u.get('credits', 0)} шт."
     prio = "♾️ Всегда (админ)" if prio_inf else f"{u.get('priority', 0)} шт."
     uname = f"@{u['username']}" if u.get("username") else "не указан"
+    gender_raw = u.get("gender", "")
+    gender_label = "👦 Мужской" if gender_raw == "male" else ("👧 Женский" if gender_raw == "female" else "выбирается при записи")
     return (
         "👤 <b>Профиль</b>\n\n"
         f"ID: <code>{user_id}</code>\n"
         f"Username: {uname}\n"
+        f"Пол: <b>{gender_label}</b>\n"
         f"Записей: <b>{status}</b>\n"
         f"Приоритетов: <b>{prio}</b>\n"
         f"Поздравлений: <b>{u.get('greetings_count', 0)}</b>\n"
@@ -1145,6 +1295,15 @@ async def enqueue_greeting_with_choice(
     is_callback: bool,
     use_priority: bool,
 ):
+    gender = context.user_data.get("gender")
+    if gender not in ("male", "female"):
+        context.user_data["step"] = "gender"
+        if is_callback:
+            await safe_edit(query_or_msg, GENDER_TEXT, reply_markup=GENDER_KB)
+        else:
+            await query_or_msg.reply_text(GENDER_TEXT, reply_markup=GENDER_KB)
+        return
+
     unlimited = admin_has_unlimited(user_id)
     charged = False
     priority_charged = False
@@ -1185,6 +1344,7 @@ async def enqueue_greeting_with_choice(
     snapshot = {
         "name": context.user_data.get("name", "Друг"),
         "age": context.user_data.get("age", 12),
+        "gender": gender,
         "time_of_day": context.user_data.get("time_of_day", "day"),
         "behaved": context.user_data.get("behaved", True),
         "hobby": context.user_data.get("hobby", "games"),
@@ -1221,6 +1381,13 @@ async def enqueue_greeting_with_choice(
 
 
 async def ask_or_enqueue(query_or_msg, context: ContextTypes.DEFAULT_TYPE, user_id: int, is_callback: bool):
+    if context.user_data.get("gender") not in ("male", "female"):
+        context.user_data["step"] = "gender"
+        if is_callback:
+            await safe_edit(query_or_msg, GENDER_TEXT, reply_markup=GENDER_KB)
+        else:
+            await query_or_msg.reply_text(GENDER_TEXT, reply_markup=GENDER_KB)
+        return
     u = get_user(user_id) or {}
     has_prio = admin_has_priority(user_id) or u.get("priority", 0) > 0
     if has_prio:
@@ -1289,6 +1456,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "back:age":
             context.user_data["step"] = "age"
             await safe_edit(query, AGE_TEXT, reply_markup=BACK_KB)
+        elif data == "back:gender":
+            context.user_data["step"] = "gender"
+            await safe_edit(query, GENDER_TEXT, reply_markup=GENDER_KB)
         elif data == "back:tod":
             context.user_data["step"] = "tod"
             await safe_edit(query, TIMEOFDAY_TEXT, reply_markup=TIMEOFDAY_KB)
@@ -1310,7 +1480,20 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
             context.user_data["step"] = "name"
             await safe_edit(query, NAME_TEXT, reply_markup=BACK_KB)
+        elif data.startswith("gender:") and step == "gender":
+            gender_val = data.split(":", 1)[1]
+            if gender_val not in ("male", "female"):
+                await query.answer("Выбери мужской или женский пол", show_alert=True)
+                return
+            context.user_data["gender"] = gender_val
+            update_user_fields(user_id, gender=gender_val)
+            context.user_data["step"] = "tod"
+            await safe_edit(query, TIMEOFDAY_TEXT, reply_markup=TIMEOFDAY_KB)
         elif data.startswith("tod:") and step == "tod":
+            if context.user_data.get("gender") not in ("male", "female"):
+                context.user_data["step"] = "gender"
+                await safe_edit(query, GENDER_TEXT, reply_markup=GENDER_KB)
+                return
             context.user_data["time_of_day"] = data.split(":", 1)[1]
             context.user_data["step"] = "behaved"
             await safe_edit(query, BEHAVED_TEXT, reply_markup=BEHAVED_KB)
@@ -1569,8 +1752,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("✍️ Напиши свой реальный возраст числом от 1 до 120.")
                 return
             context.user_data["age"] = int(text)
-            context.user_data["step"] = "tod"
-            await update.message.reply_text(TIMEOFDAY_TEXT, reply_markup=TIMEOFDAY_KB)
+            context.user_data["step"] = "gender"
+            await update.message.reply_text(GENDER_TEXT, reply_markup=GENDER_KB)
+        elif step == "gender":
+            await update.message.reply_text(GENDER_TEXT, reply_markup=GENDER_KB)
         elif step == "hobby_custom":
             if not text[:80]:
                 await update.message.reply_text("✍️ Напиши занятие текстом.")
@@ -1597,6 +1782,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    init_db()
     builder = (
         Application.builder()
         .token(BOT_TOKEN)
