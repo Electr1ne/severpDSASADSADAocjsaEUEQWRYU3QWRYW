@@ -1,16 +1,3 @@
-"""
-Бот Деда Мороза: голосовое новогоднее поздравление (с наступающим).
-Управление кнопками + ввод возраста числом + время суток + Telegram Stars + приоритет + бан + уведомления + админ-панель (SQLite).
-
-Запуск:
-    BOT_TOKEN=... SPEKO_API_KEY=... ADMIN_ID=123456789 python santa_sqlite.py
-    # если Telegram недоступен напрямую:
-    # TELEGRAM_PROXY=http://127.0.0.1:7890 python santa_sqlite.py
-
-Зависимости:
-    pip install python-telegram-bot==21.* requests python-dotenv
-"""
-
 import asyncio
 import base64
 import io
