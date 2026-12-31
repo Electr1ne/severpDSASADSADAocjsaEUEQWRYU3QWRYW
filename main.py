@@ -66,7 +66,7 @@ if not BOT_TOKEN or not SPEKO_API_KEY:
 ADMIN_ID: int | None = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
 DB_FILE = os.getenv("DB_FILE", "santa.db")
 STAR_PRICE = 5
-PRIORITY_PRICE = 10
+PRIORITY_PRICE = 7
 
 PACK_PRICES = {
     1: 5,
